@@ -361,12 +361,14 @@ public sealed class MembersTab : UserControl, IRefreshable
         Select(mid);
     }
 
-    private void DeleteMember()
+    private async void DeleteMember()
     {
         if (_detailId is not long mid) return;
         var member = Db.GetMember(mid);
         if (member == null) return;
         if (!Ui.Confirm("Delete member", $"Delete '{member.Name}' and ALL their attendance records?\nThis cannot be undone.")) return;
+        if (!await BackupManager.ProtectAsync(Window.GetWindow(this), BackupType.PreDelete, "delete this member")) return;
+        if (_detailId != mid) return; // selection changed while the backup ran
         Db.DeleteMember(mid);
         _detailId = null;
         Refresh();

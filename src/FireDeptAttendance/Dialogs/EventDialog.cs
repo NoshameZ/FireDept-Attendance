@@ -440,7 +440,7 @@ public sealed class EventDialog : Window
         return DuplicateWarningDialog.Ask(this, matches, counts);
     }
 
-    private void DeleteEvent()
+    private async void DeleteEvent()
     {
         var ev = _event!;
         var typeLabel = ev.EventType.Length > 0 ? char.ToUpper(ev.EventType[0]) + ev.EventType[1..] : ev.EventType;
@@ -449,6 +449,7 @@ public sealed class EventDialog : Window
         if (!Ui.Confirm("Delete call / meeting",
                 $"Delete this record?\n\n{label}\n\nAll attendance records for it will be removed. This cannot be undone."))
             return;
+        if (!await BackupManager.ProtectAsync(this, BackupType.PreDelete, "delete this record")) return;
         _db.DeleteEvent(ev.Id);
         Deleted = true;
         Close();

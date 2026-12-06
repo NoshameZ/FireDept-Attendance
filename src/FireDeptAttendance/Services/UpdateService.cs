@@ -111,6 +111,9 @@ public static class UpdateService
             {
                 owner.Cursor = System.Windows.Input.Cursors.Wait;
                 await mgr.DownloadUpdatesAsync(info);
+                owner.Cursor = null;
+                // Full verified backup of the data before the new version (and its migrations) runs.
+                if (!await BackupManager.ProtectAsync(owner, Core.BackupType.PreUpdate, "install the update")) return;
                 mgr.ApplyUpdatesAndRestart(info);
             }
             catch (Exception ex)

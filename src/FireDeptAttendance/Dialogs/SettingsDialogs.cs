@@ -165,8 +165,9 @@ public sealed class SettingsDialog : Window
         OnAccent($"#{dlg.Color.R:x2}{dlg.Color.G:x2}{dlg.Color.B:x2}");
     }
 
-    private void Reset()
+    private async void Reset()
     {
+        if (!await BackupManager.ProtectAsync(this, BackupType.PreDelete, "reset all settings")) return;
         S.ResetToDefaults();
         _app.ApplySettings();
         SyncControls();

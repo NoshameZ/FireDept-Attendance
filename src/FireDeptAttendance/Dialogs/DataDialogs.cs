@@ -101,7 +101,7 @@ public static class DataActions
         var msg = $"Import this database?\n\n{path}\n\n{p.Describe()}\n\n";
         msg += replacingExisting
             ? "Your current data will be saved to the backups folder first, then replaced by this database " +
-              "(use \"Restore previous backup\" to undo)."
+              "(use Backups & Recovery in Data & Storage to undo)."
             : "It will be copied into your data folder. The original file is not changed.";
         if (!Ui.Confirm("Confirm import", msg, MessageBoxImage.Question)) return (false, false);
 
@@ -140,6 +140,16 @@ public static class DataActions
         var (ok, side) = ConfirmImport(owner, path, preview, replacingExisting: true);
         if (!ok) return false;
 
+        // Full verified Pre-Import backup (database + settings + signature) before anything is replaced.
+        var prevCursor = owner?.Cursor;
+        if (owner != null) owner.Cursor = System.Windows.Input.Cursors.Wait;
+        var prot = BackupManager.ProtectBlocking(BackupType.PreImport);
+        if (owner != null) owner.Cursor = prevCursor;
+        if (!prot.Success && !Ui.Confirm("Backup failed",
+                $"A safety backup of your current data could not be made before the import:\n\n{prot.Error}\n\n" +
+                "Import anyway? (A database-only copy is still saved to the backups folder.)"))
+            return false;
+
         ImportResult? result = null;
         Exception? error = null;
         App.CloseData();
@@ -155,44 +165,76 @@ public static class DataActions
         App.Settings.LastImportFile = path;
         App.Settings.Save();
         var msg = $"Imported {result!.Imported.Members} members and {result.Imported.Events} events into:\n{AppPaths.DataDir}";
-        if (result.BackupPath != null) msg += $"\n\nYour previous data was backed up to:\n{result.BackupPath}";
+        if (prot.Success && prot.Path != null) msg += $"\n\nYour previous data was backed up to:\n{prot.Path}";
+        else if (result.BackupPath != null) msg += $"\n\nYour previous database was backed up to:\n{result.BackupPath}";
         Ui.Info("Import complete", msg);
         return true;
     }
 
-    public static bool RestoreBackup(Window? owner)
+    /// <summary>
+    /// Restore a backup chosen in Backups &amp; Recovery: confirm, close the database, let
+    /// <see cref="BackupService.Restore"/> verify → make a Pre-Restore recovery point → stage → swap (with
+    /// rollback), then reload everything. If the recovery point can't be made the user must explicitly agree.
+    /// </summary>
+    public static async Task<bool> RestoreAsync(Window owner, BackupEntry e)
     {
-        var backups = DataImport.ListBackups(AppPaths.DataDir);
-        if (backups.Count == 0)
+        if (!File.Exists(e.Path)) { Ui.Error("Restore", $"The backup file no longer exists:\n{e.Path}"); return false; }
+        string what;
+        if (e.IsLegacy)
         {
-            Ui.Info("Restore backup", $"No backups yet. A backup is saved automatically before every import or restore, in:\n{AppPaths.BackupsDir}");
-            return false;
+            var p = DataImport.Inspect(e.Path);
+            if (!p.IsValid) { Ui.Error("Not an attendance database", p.Error); return false; }
+            what = $"{p.Describe()}\n\nThis is an older database-only backup: members, events and attendance are restored; " +
+                   "your current settings and signature image stay as they are.";
         }
-        var dlg = new OpenFileDialog
-        {
-            Title = "Choose a backup to restore",
-            Filter = "Database backups (*.db)|*.db",
-            InitialDirectory = AppPaths.BackupsDir,
-            FileName = Path.GetFileName(backups[0]),
-        };
-        if (dlg.ShowDialog(owner) != true) return false;
-        var p = DataImport.Inspect(dlg.FileName);
-        if (!p.IsValid) { Ui.Error("Not an attendance database", p.Error); return false; }
+        else
+            what = "The database, settings and signature image are restored from it. Folder and backup preferences " +
+                   "on this computer (export folders, backup destination and schedule) are kept.";
         if (!Ui.Confirm("Restore backup",
-                $"Restore this backup?\n\n{dlg.FileName}\nSaved {File.GetLastWriteTime(dlg.FileName):g}\n\n{p.Describe()}\n\n" +
-                "Your current data will itself be backed up first.", MessageBoxImage.Question))
+                $"Restore this backup?\n\n{e.FileName}\n{e.TypeText} — created {e.CreatedText}\n\n{what}\n\n" +
+                "Your current data is saved first as a verified Pre-Restore recovery point, so this can be undone.",
+                MessageBoxImage.Question))
             return false;
 
-        ImportResult? result = null;
-        Exception? error = null;
+        var svc = BackupManager.CreateService();
+        BackupResult r;
+        var prevCursor = owner.Cursor;
+        owner.IsEnabled = false;
+        owner.Cursor = System.Windows.Input.Cursors.Wait;
         App.CloseData();
-        try { result = DataImport.RestoreBackup(dlg.FileName, AppPaths.DataDir); }
-        catch (Exception ex) { error = ex; }
+        try
+        {
+            r = await Task.Run(() => svc.Restore(e.Path));
+            if (r.RecoveryPointFailed)
+            {
+                owner.Cursor = prevCursor;
+                var go = Ui.Confirm("No recovery point",
+                    $"A backup of your CURRENT data could not be created:\n\n{r.Error}\n\n" +
+                    "If you continue, your current data will be replaced and there will be NO way to get it back.\n\n" +
+                    "Restore anyway?");
+                owner.Cursor = System.Windows.Input.Cursors.Wait;
+                if (go) r = await Task.Run(() => svc.Restore(e.Path, allowWithoutRecoveryPoint: true));
+                else r = new BackupResult { Error = "cancelled", Message = "Restore cancelled. Nothing was changed." };
+            }
+        }
+        catch (Exception ex) { r = BackupResult.Fail("The restore failed: " + ex.Message); }
+        finally
+        {
+            owner.IsEnabled = true;
+            owner.Cursor = prevCursor;
+        }
         if (!App.ReloadData()) return false;
-        if (error != null) { Ui.Error("Restore failed", $"Nothing was changed.\n\n{error.Message}"); return false; }
-        Ui.Info("Backup restored", $"Restored {result!.Imported.Members} members and {result.Imported.Events} events." +
-                                   (result.BackupPath != null ? $"\n\nThe data you had before was saved to:\n{result.BackupPath}" : ""));
-        return true;
+        BackupManager.RefreshStatus();
+        if (r.Success)
+        {
+            Ui.Info("Backup restored",
+                "The backup was restored and the app has reloaded the data." +
+                (r.RecoveryPointPath != null ? $"\n\nYour data from before the restore was saved to:\n{r.RecoveryPointPath}" : ""));
+            return true;
+        }
+        if (r.Error == "cancelled") { Ui.Info("Restore", r.Message); return false; }
+        Ui.Error("Restore failed", r.Message);
+        return false;
     }
 
     /// <summary>Change (or reset, when <paramref name="newDir"/> is null) the data folder.</summary>
@@ -276,6 +318,7 @@ public static class DataActions
             if (!ok) continue;
             try
             {
+                if (existing) BackupManager.ProtectBlocking(BackupType.PreImport); // best effort; a .db copy is made too
                 DataImport.Import(path, AppPaths.DataDir, includeSideFiles: side, backupCurrent: existing);
                 App.ReloadSettingsOnly();
                 App.Settings.LastImportFile = path;
@@ -329,6 +372,207 @@ public sealed class DataDialog : Window
         Build();
     }
 
+    // ---------------------------------------------------------------- Backups & Recovery
+    private DataGrid? _history;
+    private TextBlock? _historyInfo;
+    private readonly List<Button> _backupButtons = new();
+    private bool _backupBusy;
+
+    private static readonly (string Key, string Label)[] Intervals =
+        { ("daily", "Daily"), ("every3days", "Every 3 days"), ("weekly", "Weekly") };
+
+    private UIElement BuildBackups()
+    {
+        var s = App.Settings;
+        var svc = BackupManager.CreateService();
+        var st = svc.LoadState();
+        var bp = new StackPanel();
+        _backupButtons.Clear();
+        bp.Children.Add(Ui.Text("Each backup is one .zip file with the database, settings and signature image, checked " +
+                                "(checksums + database integrity) before it counts as successful. A safety backup is also made " +
+                                "before updates, imports, restores and deletions.", Lbl.Sub, true));
+
+        // status + warnings
+        var last = st.LastSuccessUtc is { } t ? t.ToLocalTime().ToString("g") : "never";
+        bp.Children.Add(Ui.M(Ui.Text($"Last successful backup: {last}", Lbl.FieldLbl), 0, 6, 0, 2));
+        void Warning(string text) => bp.Children.Add(Ui.Fg(Ui.Text("⚠ " + text, Lbl.Sub, true), "Danger"));
+        if (st.LastError != null)
+            Warning($"The last backup attempt ({st.LastErrorUtc?.ToLocalTime():g}) failed: {st.LastError}");
+        if (st.UsedFallback && st.FallbackReason != null)
+            Warning($"{st.FallbackReason} The last backup was saved to the default folder instead.");
+        if (s.BackupEnabled && BackupService.IsOverdue(BackupService.ParseInterval(s.BackupInterval), st.LastAutoUtc ?? st.LastSuccessUtc, DateTime.UtcNow))
+            Warning("The automatic backup is overdue. Click \"Back Up Now\" or check the backup folder.");
+
+        // automatic settings
+        var enabled = new CheckBox { Content = "Back up automatically", IsChecked = s.BackupEnabled, VerticalAlignment = VerticalAlignment.Center };
+        var interval = new ComboBox { Width = 130 };
+        foreach (var (_, label) in Intervals) interval.Items.Add(label);
+        interval.SelectedIndex = Math.Max(0, Array.FindIndex(Intervals, i => i.Key == s.BackupInterval));
+        var keep = new ComboBox { Width = 90 };
+        var dayOptions = new List<int> { 7, 14, 30, 60, 90, 180, 365 };
+        if (!dayOptions.Contains(s.BackupRetentionDays)) { dayOptions.Add(s.BackupRetentionDays); dayOptions.Sort(); }
+        foreach (var d in dayOptions) keep.Items.Add($"{d} days");
+        keep.SelectedIndex = dayOptions.IndexOf(s.BackupRetentionDays);
+        void SaveAuto()
+        {
+            s.BackupEnabled = enabled.IsChecked == true;
+            s.BackupInterval = Intervals[Math.Max(0, interval.SelectedIndex)].Key;
+            s.BackupRetentionDays = dayOptions[Math.Max(0, keep.SelectedIndex)];
+            interval.IsEnabled = keep.IsEnabled = s.BackupEnabled;
+            s.Save();
+            BackupManager.RefreshStatus();
+            if (s.BackupEnabled) _ = BackupManager.RunAutomaticIfDueAsync();
+        }
+        enabled.Checked += (_, _) => SaveAuto();
+        enabled.Unchecked += (_, _) => SaveAuto();
+        interval.SelectionChanged += (_, _) => SaveAuto();
+        keep.SelectionChanged += (_, _) => SaveAuto();
+        interval.IsEnabled = keep.IsEnabled = s.BackupEnabled;
+        bp.Children.Add(Row(enabled, Ui.Text("How often:", Lbl.Normal), interval, Ui.Text("Keep for:", Lbl.Normal), keep));
+        bp.Children.Add(Ui.Text($"Automatic and safety backups are kept for the chosen number of days. The first automatic backup " +
+                                $"of each month is kept as a Monthly recovery point for {s.BackupMonthlyMonths} months. Manual backups " +
+                                "and older database-only backups are never deleted automatically.", Lbl.Small, true));
+
+        // destination
+        bp.Children.Add(Ui.M(Ui.Text("Backup folder:", Lbl.FieldLbl), 0, 8, 0, 0));
+        var custom = !string.IsNullOrWhiteSpace(s.BackupDestination);
+        bp.Children.Add(PathBox(custom ? s.BackupDestination : $"(default) {svc.DefaultDestination}"));
+        var browse = Ui.Button("📁  Browse…", () =>
+        {
+            var dlg = new OpenFolderDialog
+            {
+                Title = "Choose where to save backups (a USB or network drive works too)",
+                InitialDirectory = Directory.Exists(s.BackupDestination) ? s.BackupDestination : svc.DefaultDestination,
+            };
+            if (dlg.ShowDialog(this) != true) return;
+            if (AppPaths.SamePath(dlg.FolderName, AppPaths.DataDir))
+            {
+                Ui.Warn("Backup folder", "Please choose a different folder than the data folder itself (for example a \"backups\" subfolder or another drive).");
+                return;
+            }
+            var err = AppPaths.ValidateFolder(dlg.FolderName);
+            if (err != null) { Ui.Error("Can't use that folder", $"{dlg.FolderName}\n\n{err}"); return; }
+            s.BackupDestination = AppPaths.SamePath(dlg.FolderName, svc.DefaultDestination) ? "" : dlg.FolderName;
+            s.Save();
+            Build();
+        }, "GhostButton");
+        var resetDest = Ui.Button("Reset to default", () => { s.BackupDestination = ""; s.Save(); Build(); }, "GhostButton");
+        resetDest.IsEnabled = custom;
+        var openDest = Ui.Button("Open Backup Folder", () =>
+        {
+            var dir = svc.ResolveDestination().Dir ?? svc.DefaultDestination;
+            DataActions.OpenFolder(dir);
+        }, "GhostButton");
+        bp.Children.Add(Row(browse, resetDest, openDest));
+        if (custom && !Directory.Exists(s.BackupDestination))
+            Warning("That folder is not available right now (drive unplugged?). Backups will go to the default folder until it is back.");
+
+        // history
+        bp.Children.Add(Ui.M(Ui.Text("Backup history:", Lbl.FieldLbl), 0, 8, 0, 2));
+        _history = new DataGrid
+        {
+            AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false, CanUserDeleteRows = false,
+            SelectionMode = DataGridSelectionMode.Single, HeadersVisibility = DataGridHeadersVisibility.Column,
+            Height = 220, Margin = new Thickness(0, 0, 0, 4),
+        };
+        _history.Columns.Add(Controls.GridHelper.Col("Date / time", nameof(BackupEntry.CreatedText), 135, null, center: false));
+        _history.Columns.Add(Controls.GridHelper.Col("Type", nameof(BackupEntry.TypeText), 150, null, center: false));
+        _history.Columns.Add(Controls.GridHelper.Col("Size", nameof(BackupEntry.SizeText), 75, null));
+        _history.Columns.Add(Controls.GridHelper.Col("Status", nameof(BackupEntry.StatusText), 1, null, center: false, star: true));
+        _history.SelectionChanged += (_, _) => UpdateBackupButtons();
+        bp.Children.Add(_history);
+        _historyInfo = Ui.Text("Loading…", Lbl.Small, true);
+        bp.Children.Add(_historyInfo);
+
+        var now = Ui.Button("💾  Back Up Now", BackUpNow, "AccentButton");
+        var restore = Ui.Button("↶  Restore Selected…", RestoreSelected, "GhostButton");
+        var verify = Ui.Button("✔  Verify Selected", VerifySelected, "GhostButton");
+        var refresh = Ui.Button("⟳  Refresh", () => _ = LoadHistoryAsync(), "GhostButton");
+        _backupButtons.AddRange(new[] { now, restore, verify, refresh });
+        bp.Children.Add(Row(now, restore, verify, refresh));
+        _ = LoadHistoryAsync();
+        return bp;
+    }
+
+    private BackupEntry? Selected => _history?.SelectedItem as BackupEntry;
+
+    private void UpdateBackupButtons()
+    {
+        if (_backupButtons.Count < 4) return;
+        _backupButtons[0].IsEnabled = !_backupBusy;
+        _backupButtons[1].IsEnabled = _backupButtons[2].IsEnabled = !_backupBusy && Selected != null;
+        _backupButtons[3].IsEnabled = !_backupBusy;
+    }
+
+    private void SetBackupBusy(bool busy, string? text = null)
+    {
+        _backupBusy = busy;
+        if (text != null && _historyInfo != null) _historyInfo.Text = text;
+        Cursor = busy ? System.Windows.Input.Cursors.AppStarting : null;
+        UpdateBackupButtons();
+    }
+
+    /// <summary>Read the history on a worker thread (opening every zip's manifest can be slow on USB drives).</summary>
+    private async Task LoadHistoryAsync(string? selectPath = null)
+    {
+        var grid = _history;
+        if (grid == null) return;
+        var svc = BackupManager.CreateService();
+        var keepSel = selectPath ?? Selected?.Path;
+        List<BackupEntry> list;
+        try { list = await Task.Run(svc.ListAll); }
+        catch (Exception ex) { list = new(); if (_historyInfo != null) _historyInfo.Text = "Could not read the backup folder: " + ex.Message; }
+        if (grid != _history) return; // dialog was rebuilt meanwhile
+        grid.ItemsSource = list;
+        if (keepSel != null) grid.SelectedItem = list.FirstOrDefault(e => string.Equals(e.Path, keepSel, StringComparison.OrdinalIgnoreCase));
+        if (_historyInfo != null && !_backupBusy)
+            _historyInfo.Text = list.Count == 0
+                ? "No backups yet."
+                : $"{list.Count} backup(s), {BackupService.FormatSize(list.Sum(e => e.Size))} in total. Folders: " +
+                  string.Join("; ", svc.BackupFolders());
+        UpdateBackupButtons();
+    }
+
+    private async void BackUpNow()
+    {
+        if (_backupBusy) return;
+        SetBackupBusy(true, "Creating and verifying a backup…");
+        var svc = BackupManager.CreateService();
+        BackupResult r;
+        try { r = await Task.Run(() => svc.Create(BackupType.Manual)); }
+        catch (Exception ex) { r = BackupResult.Fail(ex.Message); }
+        SetBackupBusy(false);
+        BackupManager.RefreshStatus();
+        if (r.Success)
+            Ui.Info("Backup created", $"Backup saved and verified:\n{r.Path}" +
+                                      (r.UsedFallback ? $"\n\nNote: {r.FallbackReason}\nIt was saved to the default folder instead." : ""));
+        else Ui.Error("Backup failed", r.Error ?? r.Message);
+        Build();
+    }
+
+    private async void VerifySelected()
+    {
+        if (_backupBusy || Selected is not { } e) return;
+        SetBackupBusy(true, $"Verifying {e.FileName}…");
+        var svc = BackupManager.CreateService();
+        BackupResult r;
+        try { r = await Task.Run(() => svc.Verify(e.Path)); }
+        catch (Exception ex) { r = BackupResult.Fail(ex.Message); }
+        SetBackupBusy(false);
+        if (r.Success) Ui.Info("Backup verified", $"{e.FileName}\n\nAll files match their checksums and the database passed the integrity check.");
+        else Ui.Error("Backup damaged", $"{e.FileName}\n\n{r.Error}\n\nDon't rely on this backup; choose another one or make a new backup.");
+        await LoadHistoryAsync(e.Path);
+    }
+
+    private async void RestoreSelected()
+    {
+        if (_backupBusy || Selected is not { } e) return;
+        SetBackupBusy(true, $"Restoring {e.FileName}…");
+        try { await DataActions.RestoreAsync(this, e); }
+        finally { SetBackupBusy(false); }
+        if (IsLoaded) Build();
+    }
+
     private void Build()
     {
         var s = App.Settings;
@@ -361,6 +605,8 @@ public sealed class DataDialog : Window
         df.Children.Add(Ui.Text($"Default: {AppPaths.DefaultDataDir}", Lbl.Small, true));
         sp.Children.Add(Ui.Group("Data folder", df));
 
+        sp.Children.Add(Ui.Group("Backups & Recovery", BuildBackups()));
+
         // ---- import / backups ----
         var im = new StackPanel();
         im.Children.Add(Ui.Text("Bring in members, events and attendance from another fire_dept.db — e.g. the previous version " +
@@ -372,15 +618,11 @@ public sealed class DataDialog : Window
         im.Children.Add(PathBox(string.IsNullOrEmpty(last) ? "(none yet)" : last));
         var reimport = Ui.Button("⟳  Re-import from there", () => Run(() => DataActions.ImportFromDatabase(this, last)), "GhostButton");
         reimport.IsEnabled = !string.IsNullOrEmpty(last) && File.Exists(last);
-        var backups = DataImport.ListBackups(AppPaths.DataDir);
-        var restore = Ui.Button("↶  Restore previous backup…", () => Run(() => DataActions.RestoreBackup(this)), "GhostButton");
-        restore.IsEnabled = backups.Count > 0;
         im.Children.Add(Row(
             Ui.Button("📥  Import from database…", () => Run(() => DataActions.ImportFromDatabase(this)), "AccentButton"),
-            reimport, restore));
-        im.Children.Add(Ui.Text(backups.Count > 0
-            ? $"{backups.Count} backup(s) in {AppPaths.BackupsDir} — newest {File.GetLastWriteTime(backups[0]):g}"
-            : $"Backups are saved automatically to {AppPaths.BackupsDir} before every import or restore.", Lbl.Small, true));
+            reimport));
+        im.Children.Add(Ui.Text("A full Pre-Import backup is made before every import. To undo an import, restore it under " +
+                                "Backups & Recovery above.", Lbl.Small, true));
         sp.Children.Add(Ui.Group("Import previous data", im));
 
         // ---- export folders ----

@@ -63,13 +63,54 @@ Open it with the **💾 Data & Storage** button on the status bar, from **Settin
     If the target folder already holds a database, you can't overwrite it by accident. Invalid or read-only folders are rejected with an explanation.
   - **Open folder** opens the folder in Explorer.
   - **Reset to default** switches back to `%APPDATA%\FireDeptAttendance`.
-- **Import previous data:** import from a database file, re-import from the last location, or restore the previous backup (see below).
+- **Backups & Recovery:** automatic backup settings, backup folder, backup history, and Back Up Now / Restore / Verify (see *Backups & Recovery* below).
+- **Import previous data:** import from a database file or re-import from the last location (see below).
 - **Default export folders:** where the Excel export, the batch minutes export, and single minutes documents are saved. Each one has **Browse…**, **Use Documents**, and **Open folder** buttons. If a folder is not set or no longer exists, the Documents folder is used. The folder you last saved to is remembered automatically.
 - **Install location:** the program's version and folder (see *Install location* above).
 
 How the chosen data folder is remembered: a small pointer file, `%APPDATA%\FireDeptAttendance\location.json`, stores the custom folder. Delete that file to go back to the default. If the environment variable `FIREDEPT_DATA_DIR` is set, it overrides everything, and the folder setting is locked in the app. If a custom folder becomes unavailable (for example, an unplugged drive), the app offers to start with the default folder instead.
 
-**Manual backups:** close the app, then copy the data folder.
+**Manual copies:** besides the built-in backups below, you can always close the app and copy the data folder.
+
+## Backups & Recovery
+
+Open **💾 Data & Storage → Backups & Recovery**. The status bar also shows the last backup and any warning; click it to open this section.
+
+- **What a backup is:** one file, `FireDeptBackup_YYYYMMDD_HHMMSS_<Type>.zip`, containing:
+  - a consistent copy of `fire_dept.db`, made with SQLite's online backup API while the app is running;
+  - `settings.json`;
+  - the signature image (`signature.*`);
+  - `manifest.json`, which records the format version, app version, time (UTC), backup type, and the SHA-256 and size of every file.
+
+  `location.json` is not included on purpose; it belongs to this PC, not to your records. Each backup is written to a temporary file first, then checked: the zip must open, every checksum must match, and the database must pass `PRAGMA integrity_check` with all tables present. Only then is it renamed into place and counted as successful.
+- **Automatic backups** are on by default. Choose **Daily**, **Every 3 days**, or **Weekly**.
+  - The app checks shortly after it starts and then every 30 minutes, in the background.
+  - If nothing changed since the last backup, no new file is made.
+- **Safety backups** are always made:
+  - **Pre-Update:** before an update is installed.
+  - **Pre-Import:** before a database import.
+  - **Pre-Restore:** before a restore.
+  - **Pre-Delete:** before deleting a member or a call/meeting, removing or replacing the signature image, and *Reset to Defaults* in Settings. Repeated deletes within 5 minutes reuse the previous safety backup as long as nothing changed in between.
+
+  If a safety backup fails, you're asked whether to continue anyway.
+- **Retention:**
+  - Automatic and safety backups are kept for **30 days**. You can change this with *Keep for*.
+  - The first automatic backup of each month is kept as a **Monthly** recovery point for **12 months**.
+  - **Manual** backups (**Back Up Now**) and the older `fire_dept_*.db` backups are **never** deleted automatically.
+  - Only files whose names match the pattern above are ever removed, and the newest backup is always kept.
+- **Backup folder:** the default is the `backups` folder inside the data folder. **Browse…** lets you choose any folder, including a USB or network drive, and **Reset to default** switches back. If the chosen folder is missing, read-only or full, the backup goes to the default folder instead and you see a warning. If the last backup failed or the schedule is overdue, the app warns you at startup and in this section.
+- **History** lists every backup with its date and time, type, size and status: *Verified*, *Not verified*, *Failed*, or *Legacy* for older database-only `.db` backups. **Verify Selected** re-checks any backup.
+- **Restore Selected** works in this order:
+  1. Checks the backup.
+  2. Saves your current data as a verified **Pre-Restore** backup. If that isn't possible, the restore stops unless you explicitly agree to continue without one.
+  3. Unpacks the backup into a staging folder and upgrades its schema there.
+  4. Renames your current files to `*.before-restore`.
+  5. Moves the restored files in.
+
+  If anything fails during the swap, the new files are removed, the originals are renamed back, and you're told where the recovery point is. After a successful restore, the app reloads all data.
+  - Your **folder and backup preferences on this PC** (export folders, backup folder and schedule) are kept.
+  - `location.json`, which points to the data folder, is never touched.
+  - Legacy `.db` backups restore the database only. Your current settings and signature stay as they are.
 
 ## Importing your previous data (from the Python version or another PC)
 
@@ -84,7 +125,7 @@ The Python app kept `fire_dept.db` (plus `settings.json` and `signature.*`) **in
 Other options:
 
 - **Re-import from last location:** the last imported file is remembered and can be re-imported with one click.
-- **Restore previous backup:** puts back the most recent file from `backups\`. The current data is backed up first, so a restore can be undone too.
+- **Undo an import:** restore the *Pre-Import* backup in **Backups & Recovery**. Older `backups\fire_dept_*.db` files are listed there as *Legacy* and can be restored too.
 - **First run:** if the data folder has no database, or only an empty one, the app first searches common locations for an old `fire_dept.db`:
   - the program folder and its parent;
   - `Documents` / `Desktop` sub-folders named like `FireDeptAttendance` or `fire_dept_attendance` (and their `dist` sub-folders);
@@ -94,6 +135,17 @@ Other options:
 - **Manual:** close the app and copy `fire_dept.db`, `settings.json`, and `signature.*` into the data folder.
 
 ## Changelog
+
+### v2.1.0
+- **Backups & Recovery.** Full automatic backups are now on by default.
+  - Each backup is one verified `.zip` holding the database, settings, signature image and a SHA-256 manifest.
+  - Choose a daily, every-3-days or weekly schedule. The app checks at startup and every 30 minutes, in the background, and skips the backup when nothing changed.
+  - Safety backups are made before updates, imports, restores, deletes, signature removal and settings reset.
+  - Retention: 30 days for automatic and safety backups, a monthly recovery point kept for 12 months, and manual backups that are never deleted.
+  - You can choose the backup folder (USB drives work); if it's unavailable, backups fall back to the default folder.
+  - New **Backups & Recovery** section in *Data & Storage*: history, Back Up Now, Restore Selected, Verify Selected, Open Backup Folder.
+  - Restores are verified and atomic, with automatic rollback.
+  - Older `fire_dept_*.db` backups are listed as *Legacy (database only)* and can still be verified and restored. No database schema change.
 
 ### v2.0.6
 - Duplicate-run detection. Two calls count as possible duplicates when their **location**, **call type** and **set of attending members** all match (case, extra spaces and attendee order are ignored; date, in-/out-of-town and multiplier are not compared; meetings and calls with a blank location *and* call type are skipped).

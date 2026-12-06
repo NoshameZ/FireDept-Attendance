@@ -22,6 +22,7 @@ public sealed record BackupEntry(
     public string FileName => System.IO.Path.GetFileName(Path);
     public bool IsLegacy => Type == BackupType.Legacy;
     public DateTime CreatedLocal => CreatedUtc.ToLocalTime();
+    public string CreatedText => CreatedLocal.ToString("g", CultureInfo.CurrentCulture);
     public string TypeText => BackupService.TypeText(Type);
     public string SizeText => BackupService.FormatSize(Size);
     public string StatusText => Status switch
@@ -707,6 +708,7 @@ public sealed class BackupService
             if (includeLegacy)
                 foreach (var f in Directory.GetFiles(dir, "*.db"))
                 {
+                    if (AppPaths.SamePath(f, Path.Combine(DataDir, AppPaths.DbFileName))) continue; // the live database
                     var fi = new FileInfo(f);
                     var cache = Cached(fi);
                     result.Add(new BackupEntry(fi.FullName, BackupType.Legacy, fi.LastWriteTimeUtc, fi.Length, BackupStatus.Legacy,

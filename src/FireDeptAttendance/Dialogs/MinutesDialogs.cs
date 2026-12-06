@@ -121,7 +121,7 @@ public sealed class MinutesTemplateDialog : Window
         _sigRemove.IsEnabled = p.Length > 0;
     }
 
-    private void ChooseSignature()
+    private async void ChooseSignature()
     {
         var dlg = new OpenFileDialog
         {
@@ -129,6 +129,9 @@ public sealed class MinutesTemplateDialog : Window
             Filter = "Image files (*.png;*.jpg;*.jpeg;*.gif;*.bmp)|*.png;*.jpg;*.jpeg;*.gif;*.bmp|All files (*.*)|*.*",
         };
         if (dlg.ShowDialog(this) != true) return;
+        // Replacing the signature deletes the old image file, so keep a recovery point first.
+        if (_s.SignaturePath().Length > 0 &&
+            !await BackupManager.ProtectAsync(this, BackupType.PreDelete, "replace the signature image")) return;
         string stored;
         try
         {
@@ -146,8 +149,9 @@ public sealed class MinutesTemplateDialog : Window
         RefreshSigLabel();
     }
 
-    private void RemoveSignature()
+    private async void RemoveSignature()
     {
+        if (!await BackupManager.ProtectAsync(this, BackupType.PreDelete, "remove the signature image")) return;
         _s.ClearSignature();
         _footer.RemoveSignature();
         _header.RemoveSignature();

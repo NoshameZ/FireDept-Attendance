@@ -26,6 +26,7 @@ public sealed class MainWindow : Window
     private readonly TabControl _tabs = new() { Margin = new Thickness(8) };
     private bool _syncing;
     private readonly TextBlock _verText;
+    private readonly TextBlock _backupText;
 
     public MembersTab MembersTab { get; }
     public AttendanceTab AttendanceTab { get; }
@@ -80,11 +81,22 @@ public sealed class MainWindow : Window
         upd.Padding = new Thickness(8, 2, 8, 2);
         DockPanel.SetDock(upd, Dock.Right);
         status.Children.Add(upd);
-        var data = Ui.Button("💾  Data & Storage", () => new DataDialog(this).ShowDialog(), "GhostButton");
+        var data = Ui.Button("💾  Data & Storage", OpenDataDialog, "GhostButton");
         data.Padding = new Thickness(8, 2, 8, 2);
         data.Margin = new Thickness(0, 0, 8, 0);
         DockPanel.SetDock(data, Dock.Right);
         status.Children.Add(data);
+        // Backup status (non-blocking; click to open Backups & Recovery).
+        _backupText = Ui.Text("", Lbl.Sub);
+        _backupText.Margin = new Thickness(0, 0, 12, 0);
+        _backupText.VerticalAlignment = VerticalAlignment.Center;
+        _backupText.MaxWidth = 380;
+        _backupText.TextTrimming = TextTrimming.CharacterEllipsis;
+        _backupText.Cursor = System.Windows.Input.Cursors.Hand;
+        _backupText.MouseLeftButtonUp += (_, _) => OpenDataDialog();
+        DockPanel.SetDock(_backupText, Dock.Right);
+        status.Children.Add(_backupText);
+        BackupManager.StatusChanged += UpdateBackupText;
         _verText = Ui.Text("", Lbl.Sub);
         _verText.TextTrimming = TextTrimming.CharacterEllipsis;
         UpdateStatusText();
@@ -117,6 +129,7 @@ public sealed class MainWindow : Window
         Loaded += async (_, _) =>
         {
             RefreshAll();
+            BackupManager.Start(); // automatic backup check (runs in the background)
             // Silent startup update check (no-op offline / when not installed).
             await Task.Delay(1500);
             await UpdateService.CheckAsync(this, manual: false);
@@ -154,6 +167,23 @@ public sealed class MainWindow : Window
         CurQuarter = quarter;
         QuarterId = Db.GetOrCreateQuarter(year, quarter);
         SyncToolbar();
+    }
+
+    private void OpenDataDialog()
+    {
+        new DataDialog(this).ShowDialog();
+        BackupManager.RefreshStatus();
+    }
+
+    private void UpdateBackupText()
+    {
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(UpdateBackupText); return; }
+        _backupText.Text = BackupManager.StatusText.Length > 0 ? "🛡 " + BackupManager.StatusText : "";
+        _backupText.ToolTip = BackupManager.StatusText.Length > 0
+            ? BackupManager.StatusText + "\nClick to open Backups & Recovery."
+            : null;
+        if (BackupManager.StatusIsWarning) Ui.Fg(_backupText, "Danger");
+        else Ui.Fg(_backupText, "Muted");
     }
 
     private void UpdateStatusText()
