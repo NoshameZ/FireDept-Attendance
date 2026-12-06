@@ -43,6 +43,15 @@ public sealed class AppSettings
     /// <summary>User chose "Start empty" at the first-run import prompt; don't ask again.</summary>
     public bool SkipImportPrompt { get; set; }
 
+    // Backups & Recovery (stored under "backup"; kept by ResetToDefaults and by restores/imports).
+    public bool BackupEnabled { get; set; } = true;
+    /// <summary>"daily" | "every3days" | "weekly".</summary>
+    public string BackupInterval { get; set; } = "daily";
+    public int BackupRetentionDays { get; set; } = 30;
+    public int BackupMonthlyMonths { get; set; } = 12;
+    /// <summary>Backup folder ("" = the backups folder inside the data folder).</summary>
+    public string BackupDestination { get; set; } = "";
+
     public string LastImportDir =>
         string.IsNullOrEmpty(LastImportFile) ? "" : Path.GetDirectoryName(LastImportFile) ?? "";
 
@@ -136,13 +145,36 @@ public sealed class AppSettings
             s.SkipImportPrompt = pa["skip_import_prompt"] is JsonValue sk && sk.TryGetValue<bool>(out var b) && b;
         }
 
+        if (root["backup"] is JsonObject bk)
+        {
+            if (bk["enabled"] is JsonValue ev && ev.TryGetValue<bool>(out var en)) s.BackupEnabled = en;
+            var iv = (GetStr(bk, "interval") ?? "daily").Trim().ToLowerInvariant();
+            s.BackupInterval = iv is "every3days" or "weekly" ? iv : "daily";
+            s.BackupRetentionDays = Math.Clamp(ReadInt(bk, "retention_days", 30), 1, 3650);
+            s.BackupMonthlyMonths = Math.Clamp(ReadInt(bk, "monthly_months", 12), 1, 120);
+            s.BackupDestination = (GetStr(bk, "destination") ?? "").Trim();
+        }
+
         foreach (var (k, v) in root)
             if (!Known.Contains(k)) s._extra[k] = v?.DeepClone();
         return s;
     }
 
+    private static int ReadInt(JsonObject o, string key, int def)
+    {
+        try
+        {
+            var n = o[key];
+            if (n is null) return def;
+            return n.GetValueKind() == JsonValueKind.String
+                ? int.Parse(n.GetValue<string>(), CultureInfo.InvariantCulture)
+                : (int)n.GetValue<double>();
+        }
+        catch (Exception) { return def; }
+    }
+
     private static readonly HashSet<string> Known =
-        new() { "theme", "accent", "font_size", "font_family", "rates", "defaults", "minutes", "paths" };
+        new() { "theme", "accent", "font_size", "font_family", "rates", "defaults", "minutes", "paths", "backup" };
 
     private static double ReadRate(JsonObject o, string key)
     {
@@ -190,6 +222,14 @@ public sealed class AppSettings
                 ["export_minutes_dir"] = ExportMinutesDir,
                 ["export_single_minutes_dir"] = ExportSingleMinutesDir,
                 ["skip_import_prompt"] = SkipImportPrompt,
+            },
+            ["backup"] = new JsonObject
+            {
+                ["enabled"] = BackupEnabled,
+                ["interval"] = BackupInterval,
+                ["retention_days"] = BackupRetentionDays,
+                ["monthly_months"] = BackupMonthlyMonths,
+                ["destination"] = BackupDestination,
             },
         };
         foreach (var (k, v) in _extra) root[k] = v?.DeepClone();

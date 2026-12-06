@@ -533,6 +533,279 @@ Check(ps2.ExportExcelDir == work, "reset to defaults keeps folder preferences");
 Environment.SetEnvironmentVariable("FIREDEPT_DATA_DIR", data);
 AppPaths.DefaultDirOverride = null;
 
+// ---- full backups & recovery --------------------------------------------------------
+Console.WriteLine("[Backups]");
+{
+    var sqlClear = () => Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+    var bdata = Path.Combine(work, "bk_data");
+    Directory.CreateDirectory(bdata);
+    var bdb = Path.Combine(bdata, "fire_dept.db");
+    long annId;
+    using (var d = new Database(bdb)) { annId = d.AddMember("Ann", "Alpha"); d.AddMember("Bob", "Beta"); }
+    sqlClear();
+    File.WriteAllText(Path.Combine(bdata, "settings.json"),
+        "{\"theme\":\"dark\",\"minutes\":{\"signature\":\"signature.png\"},\"paths\":{\"export_excel_dir\":\"/orig\"}}");
+    File.WriteAllBytes(Path.Combine(bdata, "signature.png"), TinyPng());
+    var legacyPath = DataImport.BackupCurrent(bdata, "before_import")!; // an old-style database-only backup
+
+    var clock = new DateTime(2026, 3, 10, 15, 0, 0, DateTimeKind.Utc);
+    var bs = new BackupService(bdata, "", "9.9.9") { UtcNow = () => clock };
+    var defaultsOk = new AppSettings();
+    Check(defaultsOk.BackupEnabled && defaultsOk.BackupInterval == "daily" && defaultsOk.BackupRetentionDays == 30,
+        "automatic backups on by default (daily, 30 days)");
+
+    // create + verify
+    var r1 = bs.Create(BackupType.Manual);
+    Check(r1.Success && !r1.Skipped && File.Exists(r1.Path), "manual backup created");
+    Check(Path.GetFileName(r1.Path!).StartsWith("FireDeptBackup_") && r1.Path!.EndsWith("_Manual.zip") &&
+          AppPaths.SamePath(Path.GetDirectoryName(r1.Path)!, Path.Combine(bdata, "backups")), "backup named + in default folder");
+    Check(BackupService.VerifyZip(r1.Path!) == null, "backup verifies");
+    Check(!Directory.GetFiles(Path.Combine(bdata, "backups"), "*.partial").Any(), "no temp files left behind");
+    using (var z = System.IO.Compression.ZipFile.OpenRead(r1.Path!))
+    {
+        var names = z.Entries.Select(e => e.FullName).OrderBy(n => n).ToList();
+        Check(names.SequenceEqual(new[] { "fire_dept.db", "manifest.json", "settings.json", "signature.png" }),
+            "zip holds db, settings, signature, manifest");
+        var man = BackupService.ReadManifest(r1.Path!)!;
+        Check(man["format"]!.GetValue<int>() == 1 && man["type"]!.GetValue<string>() == "Manual" &&
+              man["app_version"]!.GetValue<string>() == "9.9.9" && man["created_utc"] != null, "manifest metadata");
+        var allMatch = true;
+        foreach (var en in man["entries"]!.AsArray())
+        {
+            var ze = z.GetEntry(en!["name"]!.GetValue<string>())!;
+            using var st = ze.Open();
+            var h = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(st)).ToLowerInvariant();
+            allMatch &= h == en["sha256"]!.GetValue<string>() && ze.Length == en["size"]!.GetValue<long>();
+        }
+        Check(allMatch && man["entries"]!.AsArray().Count == 3, "manifest SHA-256 + size match every entry");
+        using var ss = z.GetEntry("signature.png")!.Open();
+        using var sigMs = new MemoryStream(); ss.CopyTo(sigMs);
+        Check(sigMs.ToArray().SequenceEqual(TinyPng()), "signature bytes stored exactly");
+    }
+    Check(bs.ListAll().First(e => e.Path == r1.Path).Status == BackupStatus.Verified, "history shows Verified");
+
+    // corruption detection
+    var t1 = Path.Combine(work, "tamper1.zip");
+    File.Copy(r1.Path!, t1);
+    var bytes = File.ReadAllBytes(t1);
+    for (var i = bytes.Length / 3; i < bytes.Length / 3 + 64; i++) bytes[i] ^= 0x5A;
+    File.WriteAllBytes(t1, bytes);
+    Check(BackupService.VerifyZip(t1) != null, "tampered zip bytes detected");
+    var t2 = Path.Combine(work, "tamper2.zip");
+    File.Copy(r1.Path!, t2);
+    using (var z = System.IO.Compression.ZipFile.Open(t2, System.IO.Compression.ZipArchiveMode.Update))
+    {
+        z.GetEntry("fire_dept.db")!.Delete();
+        using var w = z.CreateEntry("fire_dept.db").Open();
+        w.Write(System.Text.Encoding.ASCII.GetBytes("not a database at all"));
+    }
+    Check(BackupService.VerifyZip(t2) is { } e2 && (e2.Contains("checksum") || e2.Contains("size")),
+        "replaced database fails hash check");
+    var t3 = Path.Combine(work, "tamper3.zip");
+    File.Copy(r1.Path!, t3);
+    using (var z = System.IO.Compression.ZipFile.Open(t3, System.IO.Compression.ZipArchiveMode.Update))
+    {
+        byte[] dbBytes;
+        using (var s0 = z.GetEntry("fire_dept.db")!.Open()) using (var m0 = new MemoryStream()) { s0.CopyTo(m0); dbBytes = m0.ToArray(); }
+        for (var i = 4096; i < Math.Min(dbBytes.Length, 4096 * 3); i++) dbBytes[i] = 0xFF; // trash b-tree pages
+        z.GetEntry("fire_dept.db")!.Delete();
+        using (var w = z.CreateEntry("fire_dept.db").Open()) w.Write(dbBytes);
+        string manText;
+        using (var mr = new StreamReader(z.GetEntry("manifest.json")!.Open())) manText = mr.ReadToEnd();
+        var man = System.Text.Json.Nodes.JsonNode.Parse(manText)!.AsObject();
+        foreach (var en in man["entries"]!.AsArray())
+            if (en!["name"]!.GetValue<string>() == "fire_dept.db")
+            {
+                en["sha256"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(dbBytes)).ToLowerInvariant();
+                en["size"] = dbBytes.LongLength;
+            }
+        z.GetEntry("manifest.json")!.Delete();
+        using var mw = new StreamWriter(z.CreateEntry("manifest.json").Open());
+        mw.Write(man.ToJsonString());
+    }
+    var e3 = BackupService.VerifyZip(t3);
+    Check(e3 != null && (e3.Contains("integrity") || e3.Contains("could not be opened") || e3.Contains("missing")),
+        $"corrupt database with matching hashes fails integrity check ({e3})");
+    Check(!bs.Verify(t1).Success, "Verify() reports a damaged backup as failed (no exception)");
+
+    // skip-if-unchanged + monthly promotion
+    clock = clock.AddDays(1);
+    var r0 = bs.Create(BackupType.Automatic);
+    Check(r0.Success && r0.Skipped, "routine backup skipped when a manual backup already holds the same data");
+    using (var d = new Database(bdb)) d.AddMember("Cy", "Charlie");
+    sqlClear();
+    var ra = bs.Create(BackupType.Automatic);
+    Check(ra.Success && !ra.Skipped && ra.Path!.EndsWith("_Monthly.zip"), "first automatic backup of the month is the Monthly recovery point");
+    clock = clock.AddDays(1);
+    var rb = bs.Create(BackupType.Automatic);
+    Check(rb.Success && rb.Skipped, "routine backup skipped when nothing changed");
+    Check(bs.LoadState().LastAutoUtc == clock, "skip still counts as up to date for the schedule");
+    using (var d = new Database(bdb)) d.AddMember("Cal", "Gamma");
+    sqlClear();
+    clock = clock.AddHours(1);
+    var rc = bs.Create(BackupType.Automatic);
+    Check(rc.Success && !rc.Skipped && rc.Path!.EndsWith("_Automatic.zip"), "routine backup made after data changed");
+    File.WriteAllText(Path.Combine(bdata, "settings.json"),
+        "{\"theme\":\"light\",\"minutes\":{\"signature\":\"signature.png\"},\"paths\":{\"export_excel_dir\":\"/orig\"}}");
+    clock = clock.AddDays(1);
+    var rd = bs.Create(BackupType.Automatic);
+    Check(rd.Success && !rd.Skipped, "settings change also triggers a backup");
+
+    // interval logic
+    var now0 = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+    Check(BackupService.IsDue(BackupInterval.Daily, null, now0), "due when never backed up");
+    Check(!BackupService.IsDue(BackupInterval.Daily, now0.AddHours(-23), now0) && BackupService.IsDue(BackupInterval.Daily, now0.AddHours(-24), now0),
+        "daily interval");
+    Check(!BackupService.IsDue(BackupInterval.Every3Days, now0.AddHours(-71), now0) && BackupService.IsDue(BackupInterval.Every3Days, now0.AddDays(-3), now0),
+        "every-3-days interval");
+    Check(!BackupService.IsDue(BackupInterval.Weekly, now0.AddDays(-6.9), now0) && BackupService.IsDue(BackupInterval.Weekly, now0.AddDays(-7), now0),
+        "weekly interval");
+    Check(BackupService.ParseInterval("weekly") == BackupInterval.Weekly && BackupService.ParseInterval("every3days") == BackupInterval.Every3Days &&
+          BackupService.ParseInterval("junk") == BackupInterval.Daily && BackupService.IntervalKey(BackupInterval.Every3Days) == "every3days",
+        "interval parse/keys");
+    Check(BackupService.IsOverdue(BackupInterval.Daily, now0.AddDays(-2.5), now0) && !BackupService.IsOverdue(BackupInterval.Daily, now0.AddHours(-30), now0),
+        "overdue warning threshold");
+
+    // retention
+    var rdir = Path.Combine(work, "retention");
+    Directory.CreateDirectory(rdir);
+    var rnow = new DateTime(2026, 6, 15, 12, 0, 0, DateTimeKind.Utc);
+    string Fake(TimeSpan age, string type)
+    {
+        var p = Path.Combine(rdir, $"FireDeptBackup_{(rnow - age).ToLocalTime():yyyyMMdd_HHmmss}_{type}.zip");
+        File.WriteAllText(p, "x");
+        return p;
+    }
+    var newest = Fake(TimeSpan.FromDays(1), "Automatic");
+    var auto29 = Fake(TimeSpan.FromDays(29), "Automatic");
+    var auto31 = Fake(TimeSpan.FromDays(31), "Automatic");
+    var pre40 = Fake(TimeSpan.FromDays(40), "PreDelete");
+    var upd35 = Fake(TimeSpan.FromDays(35), "PreUpdate");
+    var mon11 = Fake(TimeSpan.FromDays(335), "Monthly");
+    var mon13 = Fake(TimeSpan.FromDays(400), "Monthly");
+    var man400 = Fake(TimeSpan.FromDays(400), "Manual");
+    var leg = Path.Combine(rdir, "fire_dept_20200101_000000_before_import.db"); File.WriteAllText(leg, "x");
+    File.SetLastWriteTimeUtc(leg, rnow.AddDays(-900));
+    var unknown = Path.Combine(rdir, "FireDeptBackup_mine.zip"); File.WriteAllText(unknown, "x");
+    var otherZip = Path.Combine(rdir, "something_else.zip"); File.WriteAllText(otherZip, "x");
+    var rs = new BackupService(bdata, rdir, "t") { UtcNow = () => rnow };
+    var del = rs.ApplyRetention(rdir);
+    Check(!File.Exists(auto31) && !File.Exists(pre40) && !File.Exists(upd35), "automatic/protective backups older than 30 days deleted");
+    Check(File.Exists(auto29) && File.Exists(newest), "backups within 30 days kept");
+    Check(File.Exists(mon11) && !File.Exists(mon13), "monthly points kept 12 months, then deleted");
+    Check(File.Exists(man400) && File.Exists(leg), "manual and legacy backups never deleted");
+    Check(File.Exists(unknown) && File.Exists(otherZip) && del.Count == 4, "unrecognised files never deleted");
+    var rdir2 = Path.Combine(work, "retention2"); Directory.CreateDirectory(rdir2);
+    var only = Path.Combine(rdir2, $"FireDeptBackup_{rnow.AddDays(-90).ToLocalTime():yyyyMMdd_HHmmss}_Automatic.zip"); File.WriteAllText(only, "x");
+    new BackupService(bdata, rdir2, "t") { UtcNow = () => rnow, RetentionDays = 30 }.ApplyRetention(rdir2);
+    Check(File.Exists(only), "the newest backup is always kept");
+
+    // legacy .db backups
+    var legEntry = bs.ListAll().FirstOrDefault(e => e.Path == Path.GetFullPath(legacyPath));
+    Check(legEntry != null && legEntry.Type == BackupType.Legacy && legEntry.Status == BackupStatus.Legacy &&
+          legEntry.TypeText == "Legacy (database only)", "legacy .db backup listed as Legacy");
+    Check(bs.Verify(legacyPath).Success && bs.ListAll().First(e => e.Path == Path.GetFullPath(legacyPath)).StatusText == "Legacy (verified)",
+        "legacy backup verifies");
+    var badLeg = Path.Combine(bdata, "backups", "fire_dept_20200101_000000_broken.db"); File.WriteAllText(badLeg, "garbage");
+    Check(!bs.Verify(badLeg).Success, "broken legacy file fails verification");
+    var sigBefore = File.ReadAllBytes(Path.Combine(bdata, "signature.png"));
+    clock = clock.AddDays(1);
+    var lr = bs.Restore(legacyPath);
+    Check(lr.Success && DataImport.Inspect(bdb).Members == 2, "legacy restore (database only)");
+    Check(lr.RecoveryPointPath != null && lr.RecoveryPointPath.EndsWith("_PreRestore.zip") && BackupService.VerifyZip(lr.RecoveryPointPath) == null,
+        "restore creates a verified Pre-Restore recovery point");
+    Check(File.ReadAllText(Path.Combine(bdata, "settings.json")).Contains("light") &&
+          File.ReadAllBytes(Path.Combine(bdata, "signature.png")).SequenceEqual(sigBefore), "legacy restore leaves settings/signature alone");
+    Check(!bs.Restore(badLeg).Success, "invalid legacy file is refused before anything changes");
+    Check(DataImport.Inspect(bdb).Members == 2, "data intact after refused restore");
+
+    // full restore round trip
+    using (var d = new Database(bdb)) { d.AddMember("Dee", "Delta"); d.AddMember("Eve", "Echo"); }
+    sqlClear();
+    File.WriteAllText(Path.Combine(bdata, "settings.json"),
+        "{\"theme\":\"light\",\"minutes\":{\"signature\":\"signature.jpg\"},\"paths\":{\"export_excel_dir\":\"/keep\"},\"backup\":{\"interval\":\"weekly\"}}");
+    File.Delete(Path.Combine(bdata, "signature.png"));
+    File.WriteAllBytes(Path.Combine(bdata, "signature.jpg"), new byte[] { 1, 2, 3, 4 });
+    clock = clock.AddDays(1);
+    var rr = bs.Restore(r1.Path!);
+    var restoredSettings = AppSettings.Load(bdata);
+    Check(rr.Success && DataImport.Inspect(bdb).Members == 2, "zip restore brings back the database");
+    Check(restoredSettings.Theme == "dark" && restoredSettings.Signature == "signature.png", "zip restore brings back settings");
+    Check(restoredSettings.ExportExcelDir == "/keep" && restoredSettings.BackupInterval == "weekly",
+        "restore keeps this computer's folder + backup settings");
+    Check(File.Exists(Path.Combine(bdata, "signature.png")) && File.ReadAllBytes(Path.Combine(bdata, "signature.png")).SequenceEqual(TinyPng()) &&
+          !File.Exists(Path.Combine(bdata, "signature.jpg")), "zip restore brings back the signature image");
+    Check(!Directory.GetFiles(bdata, "*.before-restore*").Any() && !Directory.GetDirectories(bdata, ".restore_*").Any(),
+        "no leftovers after a successful restore");
+    using (var z = System.IO.Compression.ZipFile.OpenRead(rr.RecoveryPointPath!))
+        Check(z.GetEntry("signature.jpg") != null, "recovery point captured the replaced data");
+    Check(DataImport.ListBackups(bdata).Count >= 1, "legacy backup APIs still work alongside zips");
+
+    // rollback on simulated failure
+    using (var d = new Database(bdb)) d.AddMember("Fay", "Foxtrot");
+    sqlClear();
+    File.WriteAllText(Path.Combine(bdata, "settings.json"), "{\"theme\":\"light\",\"minutes\":{\"signature\":\"signature.png\"}}");
+    var dbBefore = File.ReadAllBytes(bdb);
+    var setBefore = File.ReadAllText(Path.Combine(bdata, "settings.json"));
+    bs.RestoreSwapHook = p => { if (p.EndsWith("settings.json")) throw new IOException("simulated disk failure"); };
+    clock = clock.AddDays(1);
+    var rf = bs.Restore(rd.Path!);
+    bs.RestoreSwapHook = null;
+    Check(!rf.Success && rf.RolledBack && rf.RecoveryPointPath != null && rf.Message.Contains(rf.RecoveryPointPath),
+        "failed restore rolls back and names the recovery point");
+    Check(File.ReadAllBytes(bdb).SequenceEqual(dbBefore) && File.ReadAllText(Path.Combine(bdata, "settings.json")) == setBefore &&
+          DataImport.Inspect(bdb).Members == 3, "original files intact after rollback");
+    Check(!Directory.GetFiles(bdata, "*.before-restore*").Any(), "rollback leaves no .before-restore files");
+
+    // unavailable destination
+    var fileDest = Path.Combine(work, "i_am_a_file"); File.WriteAllText(fileDest, "x");
+    BackupResult? fr = null;
+    try { fr = new BackupService(bdata, fileDest, "t").Create(BackupType.Manual); } catch (Exception) { fr = null; }
+    Check(fr is { Success: true, UsedFallback: true } && fr.FallbackReason != null &&
+          AppPaths.SamePath(Path.GetDirectoryName(fr.Path!)!, Path.Combine(bdata, "backups")), "unavailable destination falls back to default folder");
+    var badData = Path.Combine(work, "bad_data"); Directory.CreateDirectory(badData);
+    using (new Database(Path.Combine(badData, "fire_dept.db"))) { }
+    sqlClear();
+    File.WriteAllText(Path.Combine(badData, "backups"), "a file where the folder should be");
+    BackupResult? br = null; var threw = false;
+    try { br = new BackupService(badData, fileDest, "t").Create(BackupType.Manual); } catch (Exception) { threw = true; }
+    Check(!threw && br is { Success: false } && !string.IsNullOrEmpty(br.Error), "no usable destination → error result, not exception");
+    Check(BackupState.Load(badData).LastError != null, "failure recorded in backup state");
+    var noDb = Path.Combine(work, "no_db"); Directory.CreateDirectory(noDb);
+    Check(new BackupService(noDb, "", "t").Create(BackupType.Automatic) is { Success: false }, "missing database → error result");
+
+    // protective-backup throttling
+    var pdata = Path.Combine(work, "prot_data"); Directory.CreateDirectory(pdata);
+    using (var d = new Database(Path.Combine(pdata, "fire_dept.db"))) d.AddMember("Gus", "Golf");
+    sqlClear();
+    var pclock = new DateTime(2026, 4, 2, 10, 0, 0, DateTimeKind.Utc);
+    var ps3 = new BackupService(pdata, "", "t") { UtcNow = () => pclock };
+    var p1 = ps3.Create(BackupType.PreDelete);
+    pclock = pclock.AddMinutes(1);
+    var p2 = ps3.Create(BackupType.PreDelete);
+    Check(p1.Success && !p1.Skipped && p2.Success && p2.Skipped, "repeat Pre-Delete within minutes on unchanged data is skipped");
+    pclock = pclock.AddMinutes(10);
+    var p3 = ps3.Create(BackupType.PreDelete);
+    Check(p3.Success && !p3.Skipped, "Pre-Delete made again after the throttle window");
+    using (var d = new Database(Path.Combine(pdata, "fire_dept.db"))) d.AddMember("Hal", "Hotel");
+    sqlClear();
+    pclock = pclock.AddMinutes(1);
+    var p4 = ps3.Create(BackupType.PreDelete);
+    Check(p4.Success && !p4.Skipped, "Pre-Delete not skipped when data changed");
+    pclock = pclock.AddSeconds(30);
+    var p5 = ps3.Create(BackupType.PreUpdate);
+    Check(p5.Success && !p5.Skipped, "Pre-Update backups are never throttled");
+
+    // settings round trip
+    var bset = AppSettings.Load(pdata);
+    bset.BackupEnabled = false; bset.BackupInterval = "every3days"; bset.BackupRetentionDays = 45; bset.BackupDestination = work; bset.Save();
+    var bset2 = AppSettings.Load(pdata);
+    Check(!bset2.BackupEnabled && bset2.BackupInterval == "every3days" && bset2.BackupRetentionDays == 45 && bset2.BackupDestination == work,
+        "backup settings round-trip");
+    bset2.ResetToDefaults();
+    Check(bset2.BackupDestination == work && bset2.BackupInterval == "every3days", "reset to defaults keeps backup settings");
+}
+
 Console.WriteLine($"\n{passed} passed, {failures} failed. Outputs in {work}");
 return failures == 0 ? 0 : 1;
 

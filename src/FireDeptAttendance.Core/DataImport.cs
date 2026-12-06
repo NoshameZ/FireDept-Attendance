@@ -145,6 +145,94 @@ public static class DataImport
         finally { Unstage(staged); }
     }
 
+    /// <summary>Tables every current attendance database has (created by <see cref="Database"/> migrations).</summary>
+    public static readonly string[] RequiredTables = { "members", "quarters", "events", "attendance" };
+
+    /// <summary>Tables a legacy / imported database must have at minimum.</summary>
+    public static readonly string[] MinimumTables = { "members", "events" };
+
+    /// <summary>
+    /// Consistent copy of a database that may be open and in use by the app: the SQLite online-backup
+    /// API reads straight from the live file under a shared lock, so a concurrent writer can never
+    /// produce a torn copy (unlike a raw file copy). Retries while the database is busy.
+    /// </summary>
+    public static void SnapshotLive(string liveDb, string destDb)
+    {
+        if (!File.Exists(liveDb)) throw new FileNotFoundException("The database file does not exist.", liveDb);
+        Exception? last = null;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            try
+            {
+                if (File.Exists(destDb)) File.Delete(destDb);
+                using (var src = new SqliteConnection(ConnString(liveDb, SqliteOpenMode.ReadWrite)))
+                {
+                    src.Open();
+                    using var dst = new SqliteConnection(ConnString(destDb, SqliteOpenMode.ReadWriteCreate));
+                    dst.Open();
+                    src.BackupDatabase(dst);
+                }
+                SqliteConnection.ClearAllPools();
+                return;
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6) // SQLITE_BUSY / SQLITE_LOCKED
+            {
+                last = ex;
+                Thread.Sleep(150 * (attempt + 1));
+            }
+        }
+        throw new IOException("The database stayed busy and could not be copied. Please try again.", last);
+    }
+
+    /// <summary>
+    /// Copy a database file that is NOT in use by the app (an external file or a backup) via the
+    /// backup API on a private staged copy, so -wal / hot -journal content is included and the
+    /// source is never modified.
+    /// </summary>
+    public static void CopyDatabaseFile(string srcDb, string destDb) => BackupApiCopy(srcDb, destDb);
+
+    /// <summary>
+    /// Run <c>PRAGMA integrity_check</c> and confirm the expected tables exist. Returns null when the
+    /// database is healthy, otherwise a user-readable reason. With <paramref name="stage"/> the check
+    /// runs on a private copy (use for files that might have -wal/-journal companions).
+    /// </summary>
+    public static string? CheckIntegrity(string dbPath, IReadOnlyCollection<string> requiredTables, bool stage = false)
+    {
+        if (!File.Exists(dbPath)) return "The database file is missing.";
+        string? staged = null;
+        try
+        {
+            var path = dbPath;
+            if (stage) path = staged = Stage(dbPath);
+            using var conn = new SqliteConnection(ConnString(path, stage ? SqliteOpenMode.ReadWrite : SqliteOpenMode.ReadOnly));
+            conn.Open();
+            var results = new List<string>();
+            using (var c = conn.CreateCommand())
+            {
+                c.CommandText = "PRAGMA integrity_check";
+                using var r = c.ExecuteReader();
+                while (r.Read()) results.Add(r.IsDBNull(0) ? "" : r.GetString(0));
+            }
+            if (results.Count != 1 || !string.Equals(results[0], "ok", StringComparison.OrdinalIgnoreCase))
+                return "Database integrity check failed: " + string.Join("; ", results.Take(3));
+            var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var c = conn.CreateCommand())
+            {
+                c.CommandText = "SELECT name FROM sqlite_master WHERE type='table'";
+                using var r = c.ExecuteReader();
+                while (r.Read()) tables.Add(r.GetString(0));
+            }
+            var missing = requiredTables.Where(t => !tables.Contains(t)).ToList();
+            return missing.Count == 0 ? null : "The database is missing expected tables: " + string.Join(", ", missing);
+        }
+        catch (Exception ex) { return "The database could not be opened: " + ex.Message; }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (staged != null) Unstage(staged);
+        }
+    }
+
     /// <summary>Copy <paramref name="srcDb"/> into <paramref name="destDb"/> via the backup API.</summary>
     private static void BackupApiCopy(string srcDb, string destDb)
     {
@@ -259,14 +347,24 @@ public static class DataImport
         Import(backupPath, dataDir, includeSideFiles: false, backupCurrent: true, backupLabel: "before_restore");
 
     /// <summary>Copy a settings.json, preserving the destination's "paths" section (folder preferences).</summary>
-    private static bool CopySettingsKeepingPaths(string src, string dest)
+    private static bool CopySettingsKeepingPaths(string src, string dest) => MergeSettings(src, dest, dest, "paths");
+
+    /// <summary>
+    /// Write <paramref name="src"/> settings to <paramref name="dest"/>, but keep the given top-level
+    /// sections (e.g. "paths", "backup") as they are in <paramref name="keepFrom"/> (if that file exists).
+    /// </summary>
+    public static bool MergeSettings(string src, string dest, string keepFrom, params string[] keepKeys)
     {
         try
         {
             var root = JsonNode.Parse(File.ReadAllText(src)) as JsonObject;
             if (root is null) return false;
-            if (File.Exists(dest) && JsonNode.Parse(File.ReadAllText(dest)) is JsonObject cur && cur["paths"] is JsonNode p)
-                root["paths"] = p.DeepClone();
+            if (File.Exists(keepFrom) && JsonNode.Parse(File.ReadAllText(keepFrom)) is JsonObject cur)
+                foreach (var k in keepKeys)
+                {
+                    if (cur[k] is JsonNode p) root[k] = p.DeepClone();
+                    else root.Remove(k);
+                }
             var tmp = dest + ".tmp";
             File.WriteAllText(tmp, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             File.Move(tmp, dest, overwrite: true);
