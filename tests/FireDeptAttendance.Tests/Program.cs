@@ -180,6 +180,61 @@ Check(ExcelExporter.EventHeaderLabel(new Event { EventType = "meeting", Title = 
         Check(inT.Cell(4, 2).Style.Alignment.WrapText && outT.Row(4).Height > 16, "long call types wrap with taller row");
     }
 }
+Console.WriteLine("[Duplicates]");
+{
+    using var ddb = new Database(Path.Combine(work, "dups.db"));
+    var a1 = ddb.AddMember("Al", "One"); var a2 = ddb.AddMember("Bo", "Two"); var a3 = ddb.AddMember("Cy", "Three");
+    long Call(string date, string loc, string type, string cat, int mult, params long[] who)
+    {
+        var id = ddb.AddEvent("call", date, loc, type, cat, mult);
+        ddb.SaveEventAttendance(id, who.ToDictionary(w => w, _ => true));
+        return id;
+    }
+    var e1 = Call("2025-01-05", "123 Main St", "Smoke Alarm", "in_town", 1, a1, a2);
+    var e2 = Call("2025-02-07", "  123   MAIN st ", "smoke   alarm", "out_of_town", 3, a2, a1);  // case/space/cat/mult differ
+    var e3 = Call("2025-01-06", "123 Main St", "Smoke Alarm", "in_town", 1, a1, a2, a3);       // different attendees
+    var e4 = Call("2025-01-07", "123 Main St", "Structure Fire", "in_town", 1, a1, a2);        // different call type
+    var e5 = Call("2025-01-08", "9 Elm St", "Smoke Alarm", "in_town", 1, a1, a2);              // different location
+    var b1 = Call("2025-03-01", "", "", "in_town", 1, a1);                                      // blank loc + type
+    var b2 = Call("2025-03-02", " ", "", "in_town", 1, a1);
+    var m1d = ddb.AddEvent("meeting", "2025-01-09", "Station", "Meetings", null, 1);
+    ddb.SaveEventAttendance(m1d, new Dictionary<long, bool> { [a1] = true });
+    var m2d = ddb.AddEvent("meeting", "2025-02-09", "Station", "Meetings", null, 1);
+    ddb.SaveEventAttendance(m2d, new Dictionary<long, bool> { [a1] = true, [a2] = false });
+
+    Check(DuplicateDetector.Normalize("  Smoke \t  ALARM ") == "smoke alarm", "normalize trims, collapses whitespace, lowercases");
+    var exact = DuplicateDetector.FindMatches(ddb, "call", "123 Main St", "Smoke Alarm", new long[] { a2, a1 });
+    Check(exact.Select(e => e.Id).OrderBy(i => i).SequenceEqual(new[] { e1, e2 }), "exact match (and case/whitespace variant) found");
+    var caseWs = DuplicateDetector.FindMatches(ddb, "call", "123 MAIN ST   ", "  SMOKE ALARM", new long[] { a1, a2 });
+    Check(caseWs.Count == 2, "case and whitespace differences still match");
+    Check(DuplicateDetector.FindMatches(ddb, "call", "123 Main St", "Smoke Alarm", new long[] { a1 }).Count == 0, "different attendee set does not match");
+    Check(DuplicateDetector.FindMatches(ddb, "call", "123 Main St", "Vehicle Fire", new long[] { a1, a2 }).Count == 0, "different call type does not match");
+    Check(DuplicateDetector.FindMatches(ddb, "call", "77 Oak Ave", "Smoke Alarm", new long[] { a1, a2 }).Count == 0, "different location does not match");
+    var self = DuplicateDetector.FindMatches(ddb, "call", "123 Main St", "Smoke Alarm", new long[] { a1, a2, a3 }, e3);
+    Check(self.Count == 0, "editing an event never matches itself");
+    var selfE1 = DuplicateDetector.FindMatches(ddb, "call", "123 Main St", "Smoke Alarm", new long[] { a1, a2 }, e1);
+    Check(selfE1.Count == 1 && selfE1[0].Id == e2, "editing e1 still finds its real twin e2 only");
+    Check(DuplicateDetector.FindMatches(ddb, "meeting", "Station", "Meetings", new long[] { a1 }).Count == 0, "meetings are ignored (save-time)");
+    Check(DuplicateDetector.FindMatches(ddb, "call", "", "  ", new long[] { a1 }).Count == 0, "blank location + call type skipped");
+    var groups = DuplicateDetector.FindAllGroups(ddb);
+    Check(groups.Count == 1 && groups[0].Select(e => e.Id).SequenceEqual(new[] { e1, e2 }),
+          $"full scan groups only e1+e2 (groups: {groups.Count}; meetings, blanks, e3-e5 excluded)");
+    var e6 = Call("2025-04-01", "9 elm st", "SMOKE ALARM", "in_town", 2, a1, a2);
+    groups = DuplicateDetector.FindAllGroups(ddb);
+    Check(groups.Count == 2 && groups[1].Select(e => e.Id).SequenceEqual(new[] { e5, e6 }), "full scan returns separate groups ordered by date");
+    var desc = DuplicateDetector.Describe(ddb.GetEvent(e2)!, 2);
+    Check(desc.Contains("02/07/2025") && desc.Contains("Out-of-Town") && desc.Contains("2 attending"), "describe: " + desc);
+    _ = b1; _ = b2; _ = e4;
+}
+if (srcDb != null)
+{
+    using var rdb = new Database(Path.Combine(legacy, "fire_dept.db"));   // copy of the real DB; read-only use
+    var rg = DuplicateDetector.FindAllGroups(rdb);
+    Console.WriteLine($"    real DB: {rg.Count} duplicate group(s), {rg.Sum(g => g.Count)} runs");
+    var rc = rdb.AttendeeCountsByEvent();
+    foreach (var g in rg.Take(10))
+        Console.WriteLine("      group: " + string.Join("  ||  ", g.Select(e => DuplicateDetector.Describe(e, rc.GetValueOrDefault(e.Id)))));
+}
 var xlsxAll = Path.Combine(work, "all.xlsx");
 ExcelExporter.ExportQuarterWorkbook(db, xlsxAll, null, true, false);
 Check(File.Exists(xlsxAll), "all-quarters export");

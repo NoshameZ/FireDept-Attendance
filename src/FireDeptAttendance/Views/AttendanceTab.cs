@@ -81,6 +81,10 @@ public sealed class AttendanceTab : UserControl, IRefreshable
         var add = Ui.Button("➕ Add New Call / Meeting", AddEvent, "AccentButton");
         DockPanel.SetDock(add, Dock.Left);
         ctrl.Children.Add(add);
+        var dup = Ui.M(Ui.Button("🔎 Check for Duplicates", CheckDuplicates, "GhostButton"), 6, 0, 0, 0);
+        dup.ToolTip = "Find runs with the same location, call type and attendees";
+        DockPanel.SetDock(dup, Dock.Left);
+        ctrl.Children.Add(dup);
         DockPanel.SetDock(_scopeAll, Dock.Right);
         ctrl.Children.Add(_scopeAll);
         _scopeAll.Click += (_, _) => Refresh();
@@ -551,6 +555,17 @@ public sealed class AttendanceTab : UserControl, IRefreshable
         RefreshOthers();
         if (_grid.ItemsSource is List<Row> rows && rows.Any(r => r.Id == eid)) SelectEvent(eid);
         else ShowOverview();
+    }
+
+    private void CheckDuplicates()
+    {
+        var dlg = new DuplicatesDialog(Window.GetWindow(this));
+        dlg.ShowDialog();
+        if (!dlg.Changed) return;
+        if (_detailId is long id && Db.GetEvent(id) == null) _detailId = null;
+        Refresh();
+        RefreshOthers();
+        if (_detailId is long keep) SelectEvent(keep); else ShowOverview();
     }
 
     private void OpenMinutes(Event ev) => new MinutesDialog(Window.GetWindow(this), ev).ShowDialog();

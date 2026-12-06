@@ -673,6 +673,19 @@ CREATE TABLE IF NOT EXISTS attendance (
         }
     }
 
+    /// <summary>Present member ids for every event (event_id → set), in one query.</summary>
+    public Dictionary<long, HashSet<long>> PresentMembersByEvent()
+    {
+        var map = new Dictionary<long, HashSet<long>>();
+        foreach (var (eid, mid) in Query("SELECT event_id, member_id FROM attendance WHERE present = 1",
+                     r => (Lng(r, "event_id"), Lng(r, "member_id"))))
+        {
+            if (!map.TryGetValue(eid, out var set)) map[eid] = set = new HashSet<long>();
+            set.Add(mid);
+        }
+        return map;
+    }
+
     public Dictionary<long, bool> GetEventAttendance(long eventId) =>
         Query("SELECT member_id, present FROM attendance WHERE event_id = $p0",
             r => (Lng(r, "member_id"), Lng(r, "present") != 0), eventId).ToDictionary(t => t.Item1, t => t.Item2);

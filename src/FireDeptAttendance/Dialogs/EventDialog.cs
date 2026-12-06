@@ -390,6 +390,7 @@ public sealed class EventDialog : Window
             Ui.Error("Cannot save", "Date must be a valid date in MM/DD/YYYY format.");
             return;
         }
+        if (etype == "call" && !ConfirmNotDuplicate(title)) return;
         long eid;
         try
         {
@@ -412,6 +413,31 @@ public sealed class EventDialog : Window
         if (_checked.Count > 0) _db.SaveEventAttendance(eid, _checked);
         SavedId = eid;
         Close();
+    }
+
+    /// <summary>
+    /// Warn (never block) when this call matches an existing run: same location, call type and
+    /// attendees. Returns false when the user chooses "Go Back" (dialog stays open, entries intact).
+    /// </summary>
+    private bool ConfirmNotDuplicate(string callType)
+    {
+        List<Event> matches;
+        Dictionary<long, long> counts;
+        try
+        {
+            // Final attendance = what is stored now, overridden by the grid (mirrors SaveEventAttendance).
+            var present = new Dictionary<long, bool>(_existing);
+            foreach (var (id, p) in _checked) present[id] = p;
+            matches = DuplicateDetector.FindMatches(_db, "call", _loc.Text, callType,
+                present.Where(kv => kv.Value).Select(kv => kv.Key), _isEdit ? _event!.Id : null);
+            if (matches.Count == 0) return true;
+            counts = _db.AttendeeCountsByEvent();
+        }
+        catch (Exception)
+        {
+            return true; // the check is advisory only
+        }
+        return DuplicateWarningDialog.Ask(this, matches, counts);
     }
 
     private void DeleteEvent()

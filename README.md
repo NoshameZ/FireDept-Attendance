@@ -95,6 +95,11 @@ Other options:
 
 ## Changelog
 
+### v2.0.6
+- Duplicate-run detection. Two calls count as possible duplicates when their **location**, **call type** and **set of attending members** all match (case, extra spaces and attendee order are ignored; date, in-/out-of-town and multiplier are not compared; meetings and calls with a blank location *and* call type are skipped).
+- Saving a new or edited call that matches existing runs shows a warning listing each match (date, call type, location, in/out-of-town, attendee count) with **Save Anyway** or **Go Back** (entries are kept). It is a warning only and never blocks saving.
+- New **🔎 Check for Duplicates** button on the Attendance tab (next to "Add New Call / Meeting") scans every run and lists duplicate groups; double-click a run to open it in the normal edit dialog to change or delete it. Nothing is deleted automatically. No database schema change.
+
 ### v2.0.5
 - Excel export: the row under each date on the In-Town / Out-of-Town Calls sheets now shows the call type (e.g. "Smoke Alarm", "Structure Fire") instead of "Call (in-town)". Calls with no type recorded fall back to "Call (In-Town)" / "Call (Out-of-Town)". Meetings, sheets, totals and weighting are unchanged.
 
